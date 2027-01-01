@@ -90,11 +90,22 @@ export async function uploadFit(
   // risk). The exclusions matter here: on a replace the watch copy sits at the
   // same start time, so without them this resolves to the activity the caller is
   // about to delete and every later call 404s on a dead id (#596).
+  //
+  // Garmin has accepted the import by now, so a lookup that fails does not fail the
+  // upload: it returns with no activity id, as when the lookup finds nothing, and
+  // the caller resolves the id later. Letting the error out would be wrong twice.
+  // The caller would record a failed upload for an activity that is on Garmin, and
+  // under a rate limiter a 429 here would run this function again and post the
+  // same FIT a second time (#834).
   if (!activityId && workoutStart) {
-    for (const wait of [3, 5, 10]) {
-      await sleep(wait);
-      activityId = await findActivityByStartTime(client, workoutStart, excludeActivityIds);
-      if (activityId) break;
+    try {
+      for (const wait of [3, 5, 10]) {
+        await sleep(wait);
+        activityId = await findActivityByStartTime(client, workoutStart, excludeActivityIds);
+        if (activityId) break;
+      }
+    } catch {
+      activityId = null;
     }
   }
   return { uploadId, activityId };
@@ -228,6 +239,48 @@ export async function deleteActivity(client: GarminClient, activityId: number): 
   if (![200, 204].includes(res.status)) throw new Error(`delete activity ${activityId} → ${res.status}`);
 }
 
+/** A Garmin request that failed, with its HTTP status, so a caller can tell "already gone" (404) apart. */
+export class GarminHttpError extends Error {
+  constructor(
+    readonly method: string,
+    readonly path: string,
+    readonly status: number,
+  ) {
+    super(`Garmin ${method} ${path} → ${status}`);
+    this.name = "GarminHttpError";
+  }
+}
+
+/**
+ * DELETE a connectapi path, such as a saved workout or a calendar entry (#829).
+ *
+ * garmin-auth's client had no DELETE before 0.9, so this sends the request the
+ * way `deleteActivity` does, with one token refresh on a 401. A 404 resolves as
+ * "gone", since the thing is then already deleted, often in Garmin Connect
+ * itself. Any other failure throws a `GarminHttpError`.
+ */
+export async function deleteConnectApi(client: GarminClient, path: string): Promise<"deleted" | "gone"> {
+  const url = `https://connectapi.${client.domain}${path}`;
+  const req = () =>
+    fetch(url, {
+      method: "DELETE",
+      headers: nativeHeaders(client.di_token ?? "", {
+        Accept: "application/json",
+        "X-Lang": "en",
+        "X-GCExperience": "GC5",
+        "Accept-Language": "en-US,en;q=0.9",
+      }),
+    });
+  let res = await req();
+  if (res.status === 401) {
+    await client.refreshDiToken();
+    res = await req();
+  }
+  if (res.status === 404) return "gone";
+  if (!res.ok) throw new GarminHttpError("DELETE", path, res.status);
+  return "deleted";
+}
+
 /**
  * The original file Garmin holds for an activity, which for a watch recording
  * is the device FIT and the only place its per-second heart rate exists.
@@ -299,6 +352,18 @@ export async function getDailyHeartRate(
   client: GarminClient,
   date: string,
 ): Promise<DailyHeartRateValue[]> {
+  return (await readDailyHeartRate(client, date)) ?? [];
+}
+
+/**
+ * The same readings, with null when Garmin could not be asked: a refused or
+ * broken request, or no answer at all. An answer that says there is nothing
+ * for this user stays an empty list.
+ */
+export async function readDailyHeartRate(
+  client: GarminClient,
+  date: string,
+): Promise<DailyHeartRateValue[] | null> {
   const day = String(date).slice(0, 10);
   if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) return [];
   // Keyed by the display name when there is one. Without it, the unkeyed path
@@ -315,8 +380,10 @@ export async function getDailyHeartRate(
     return values.filter(
       (v): v is DailyHeartRateValue => Array.isArray(v) && v.length >= 2 && typeof v[0] === "number",
     );
-  } catch {
-    return [];
+  } catch (err) {
+    const status = (err as { status?: unknown }).status;
+    const answered = typeof status === "number" && status >= 400 && status < 500 && status !== 429;
+    return answered ? [] : null;
   }
 }
 

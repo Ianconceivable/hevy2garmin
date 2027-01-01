@@ -77,6 +77,7 @@ describe("loadSyncSettings", () => {
       },
       hrFusion: true,
       descriptionEnabled: true,
+      photos: true,
     });
     expect(s.merge.enabled).toBe(DEFAULT_SYNC_SETTINGS.merge.enabled);
   });
@@ -95,6 +96,13 @@ describe("loadSyncSettings", () => {
     const s = await loadSyncSettings(brokenSql());
     expect(s.merge.enabled).toBe(true);
     expect(s.hrFusion).toBe(true);
+    expect(s.photos).toBe(true);
+  });
+
+  it("reads Sync workout photos, on unless the user turned it off (#237)", async () => {
+    expect((await loadSyncSettings(fakeSql({ workout_photos: { enabled: false } }))).photos).toBe(false);
+    expect((await loadSyncSettings(fakeSql({ workout_photos: { enabled: true } }))).photos).toBe(true);
+    expect((await loadSyncSettings(fakeSql({ workout_photos: { enabled: "no" } }))).photos).toBe(true);
   });
 
   it("respects merge_mode false, which is a user saying no", async () => {
@@ -140,7 +148,7 @@ describe("the profile and timing settings", () => {
   it("reads the user's own body and set times, in the engine's spelling", async () => {
     const s = await loadSyncSettings(
       fakeSql({
-        user_profile: { weight_kg: 93.5, birth_year: 1994, vo2max: 52, timezone: "Europe/Athens" },
+        user_profile: { weight_kg: 93.5, birth_year: 1985, vo2max: 52, timezone: "Europe/Paris" },
         timing: {
           working_set_seconds: 60,
           warmup_set_seconds: 30,
@@ -151,9 +159,9 @@ describe("the profile and timing settings", () => {
     );
     expect(s.profile).toEqual({
       weightKg: 93.5,
-      birthYear: 1994,
+      birthYear: 1985,
       vo2max: 52,
-      timezone: "Europe/Athens",
+      timezone: "Europe/Paris",
       workingSetS: 60,
       warmupSetS: 30,
       restSetsS: 180,
